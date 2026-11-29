@@ -7,6 +7,7 @@ from unittest.mock import mock_open, patch
 
 import requests
 
+import today
 from today import GitHubStatsGenerator
 
 
@@ -121,6 +122,53 @@ class RepositoryStatsTest(unittest.TestCase):
         with patch('today.requests.post', side_effect=[first_page, requests.Timeout('timeout')]):
             with self.assertRaises(requests.Timeout):
                 self.generator.cache_builder([self.repo('owner/repo')], 0, False)
+        self.assertEqual(self.cache.read_text(), original)
+
+    @staticmethod
+    def history_page(additions: int, deletions: int) -> requests.Response:
+        page = requests.Response()
+        page.status_code = 200
+        page.json = lambda: {'data': {'repository': {'defaultBranchRef': {
+            'target': {'history': {
+                'edges': [{'node': {
+                    'author': {'user': {'id': 'owner-id'}, 'email': None},
+                    'additions': additions,
+                    'deletions': deletions,
+                }}],
+                'pageInfo': {'hasNextPage': False, 'endCursor': None},
+            }},
+        }}}}
+        return page
+
+    @staticmethod
+    def status_response(status: int) -> requests.Response:
+        response = requests.Response()
+        response.status_code = status
+        return response
+
+    def test_gateway_timeout_is_retried(self) -> None:
+        # GitHub GraphQL returns 504 on heavy history pages now and then.
+        # One such reply must not fail the daily README build.
+        self.cache.write_text(self.cache_line('owner/repo', 9))
+        self.generator.owner_id = {'id': 'owner-id'}
+        replies = [self.status_response(504), self.history_page(50, 10)]
+        with patch('today.time.sleep') as wait:
+            with patch('today.requests.post', side_effect=replies) as post:
+                totals = self.generator.cache_builder(
+                    [self.repo('owner/repo')], 0, False)
+        self.assertEqual(post.call_count, 2)
+        wait.assert_called_once()
+        self.assertEqual(totals[:3], [50, 10, 40])
+
+    def test_persistent_gateway_timeout_preserves_cache(self) -> None:
+        original = self.cache_line('owner/repo', 9)
+        self.cache.write_text(original)
+        with patch('today.time.sleep'):
+            with patch('today.requests.post',
+                       side_effect=lambda *_, **__: self.status_response(504)) as post:
+                with self.assertRaises(requests.HTTPError):
+                    self.generator.cache_builder([self.repo('owner/repo')], 0, False)
+        self.assertEqual(post.call_count, today.MAX_HISTORY_ATTEMPTS)
         self.assertEqual(self.cache.read_text(), original)
 
     def test_api_errors_preserve_cache(self) -> None:

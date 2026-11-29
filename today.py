@@ -7,9 +7,20 @@ import time
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http import HTTPStatus
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# GitHub GraphQL can time out at its gateway on heavy commit history
+# pages. These replies are transient, so retry them before failing.
+TRANSIENT_STATUSES = frozenset({
+    HTTPStatus.BAD_GATEWAY,
+    HTTPStatus.SERVICE_UNAVAILABLE,
+    HTTPStatus.GATEWAY_TIMEOUT,
+})
+MAX_HISTORY_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 5
 
 
 class GitHubStatsGenerator:
@@ -222,13 +233,7 @@ class GitHubStatsGenerator:
         variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
         
         try:
-            request = requests.post(
-                'https://api.github.com/graphql',
-                json={'query': query, 'variables': variables},
-                headers=self.headers,
-                timeout=30
-            )
-            
+            request = self.post_history(query, variables)
             request.raise_for_status()
             if request.status_code == 200:
                 if request.json().get('errors'):
@@ -254,6 +259,29 @@ class GitHubStatsGenerator:
         except requests.exceptions.RequestException as e:
             logger.error(f"Request error for {owner}/{repo_name}: {e}")
             raise
+
+    def post_history(self, query: str, variables: dict) -> requests.Response:
+        """Return the history reply. Transient gateway errors are retried, with
+        MAX_HISTORY_ATTEMPTS requests in total; then the last reply is returned."""
+        for attempt in range(1, MAX_HISTORY_ATTEMPTS + 1):
+            response = requests.post(
+                'https://api.github.com/graphql',
+                json={'query': query, 'variables': variables},
+                headers=self.headers,
+                timeout=30
+            )
+            if response.status_code not in TRANSIENT_STATUSES:
+                return response
+            if attempt == MAX_HISTORY_ATTEMPTS:
+                return response
+
+            delay = RETRY_BACKOFF_SECONDS * attempt
+            logger.warning(
+                f"History query got {response.status_code}, retry "
+                f"{attempt}/{MAX_HISTORY_ATTEMPTS - 1} in {delay}s")
+            time.sleep(delay)
+
+        return response
 
     def loc_counter_one_repo(self, owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
         """Calculate lines of code statistics for a single repository"""
